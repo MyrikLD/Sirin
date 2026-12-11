@@ -2,11 +2,20 @@ import asyncio
 
 import pytest
 from pydantic_ai import ModelRequest, ModelResponse, TextPart, UnexpectedModelBehavior, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, DeltaThinkingPart, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaThinkingPart, DeltaToolCall, FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
 
 from sirin import agent as agent_module
-from sirin.agent import MAX_HISTORY_TURNS, OUTPUT_RETRIES, Agent, PersonalServer, TurnDeps, _last_turns
+from sirin.agent import (
+    MAX_HISTORY_TURNS,
+    MAX_TOOL_ROUNDS,
+    MCP_TOOL_RETRIES,
+    OUTPUT_RETRIES,
+    Agent,
+    PersonalServer,
+    TurnDeps,
+    _last_turns,
+)
 from sirin.config import LLMConfig, McpServerConfig
 from sirin.oauth import OAuthManager
 
@@ -116,3 +125,31 @@ async def test_a_model_that_stays_empty_fails_and_every_response_is_logged(db, c
     with agent._agent.override(model=FunctionModel(stream_function=stream)), pytest.raises(UnexpectedModelBehavior):
         await agent.reply("dialog", "Hello", TurnDeps(device="kitchen"))
     assert len([r for r in caplog.records if "empty model response" in r.message]) == OUTPUT_RETRIES + 1
+
+
+async def test_the_last_round_has_no_tools_so_a_tool_loop_ends_in_an_answer(db):
+    tools_offered = []
+
+    async def stream(messages: list, info: AgentInfo):
+        tools_offered.append(len(info.function_tools))
+        if info.function_tools:
+            yield {0: DeltaToolCall(name="look", json_args="{}")}
+        else:
+            yield "Found nothing new."
+
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    def look() -> str:
+        return "more to look at"
+
+    agent = Agent(LLMConfig(), [], OAuthManager(db, _ignore), lambda: None, [toolset])
+    with agent._agent.override(model=FunctionModel(stream_function=stream)):
+        assert await agent.reply("dialog", "Look around", TurnDeps(device="kitchen")) == "Found nothing new."
+    assert tools_offered == [1] * MAX_TOOL_ROUNDS + [0]
+
+
+async def test_an_mcp_tool_may_be_retried_more_than_once(db):
+    server = McpServerConfig(name="ha", url="http://127.0.0.1:1/mcp")
+    toolset = await agent_module.build_toolset(server, OAuthManager(db, _ignore))
+    assert toolset.wrapped.max_retries == MCP_TOOL_RETRIES > 1

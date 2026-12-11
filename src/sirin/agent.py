@@ -10,6 +10,7 @@ import httpx2
 import numpy as np
 from mcp.client.auth import OAuthClientProvider
 from mcp.types import Tool
+from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import Agent as PydanticAgent
 from pydantic_ai import (
@@ -35,6 +36,7 @@ from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import ERROR_OUTCOMES
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 
 from sirin.config import LLMConfig, McpServerConfig
@@ -51,6 +53,9 @@ LLM_TIMEOUT_S = 60
 # Times the model is asked again after a response with neither text nor a tool call. Some OpenAI-compatible
 # servers give such an empty response, for example after a tool result, and more than once in a row.
 OUTPUT_RETRIES = 3
+# Times the model may call an MCP tool again after the server answered with an error. The model reads the error and
+# usually corrects its arguments; when the budget runs out the whole run fails, not only the call.
+MCP_TOOL_RETRIES = 3
 # User turns of a dialog that the model sees again; older ones are forgotten.
 MAX_HISTORY_TURNS = 20
 # Pause before an MCP server that failed or was lost is tried again; it doubles up to the maximum.
@@ -154,7 +159,10 @@ class Agent:
         self.tool_status: dict[str, ItemStatus] = {}
         self.personal_status: dict[int, ItemStatus] = {}
         model = cfg.current
-        provider = OpenAICompatibleProvider("local", base_url=model.base_url, api_key=model.api_key or "none")
+        # The device stops waiting long before LLM_TIMEOUT_S times the client's default 3 attempts, so a timed-out
+        # request ends the turn with the error reply instead of being sent again.
+        client = AsyncOpenAI(base_url=model.base_url, api_key=model.api_key or "none", max_retries=0)
+        provider = OpenAICompatibleProvider("local", openai_client=client)
         self._agent = PydanticAgent(
             OpenAIChatModel(model.model, provider=provider),
             deps_type=TurnDeps,
@@ -250,7 +258,9 @@ class Agent:
             message_history=history,
             deps=turn,
             usage_limits=UsageLimits(request_limit=MAX_TOOL_ROUNDS + 1),
-            toolsets=[*self._toolsets_for(turn), *self._builtin_tools],
+            toolsets=[
+                toolset.prepared(_no_tools_in_last_round) for toolset in self._toolsets_for(turn) + self._builtin_tools
+            ],
         ) as events:
             async for event in events:
                 if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
@@ -283,6 +293,11 @@ class Agent:
         now = time.monotonic()
         self._history = {k: v for k, v in self._history.items() if now - v[0] < self._cfg.conversation_ttl_s}
         return self._history.get(conversation_id, (now, []))[1]
+
+
+async def _no_tools_in_last_round(ctx: RunContext[TurnDeps], tools: list[ToolDefinition]) -> list[ToolDefinition]:
+    """No tools for the last request the usage limit allows, so the model answers with what it found."""
+    return [] if ctx.usage.requests >= MAX_TOOL_ROUNDS else tools
 
 
 def _log_empty_responses(conversation_id: str, messages: list[ModelMessage], history: list[ModelMessage]) -> None:
@@ -344,7 +359,13 @@ async def build_toolset(
     """auth overrides the stored-token OAuth provider, for the login flow itself; owner_id picks a personal server."""
     if server.oauth and auth is None:
         auth = await oauth.provider(server, owner_id)
-    mcp = MCPToolset(server.url, id=server.name, headers=server.headers or None, auth=auth)
+    mcp = MCPToolset(
+        server.url,
+        id=server.name,
+        headers=server.headers or None,
+        auth=auth,
+        max_retries=MCP_TOOL_RETRIES,
+    )
     return IsolatedToolset(mcp, on_lost)
 
 
