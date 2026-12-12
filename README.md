@@ -34,7 +34,7 @@ The Docker image already contains the VAD model and the voice models. To recogni
 ```sh
 voxlock=https://huggingface.co/arbazsiddiqui/voxlock/resolve/2413b292bc2c337bfc19a9802aaf3e011e68e9c4/onnx/v2
 curl -fL --create-dirs -o models/voices/speaker.onnx \
-  https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx
+  https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/a8055d6daef723a6a4ecf4de233708575bf4994f/wespeaker_en_voxceleb_resnet34_LM.onnx
 curl -fL -o models/voices/enroll.onnx $voxlock/enroll.onnx
 curl -fL -o models/voices/chunk.onnx $voxlock/chunk_int8.onnx
 sha256sum -c <<EOF
